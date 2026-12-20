@@ -53,12 +53,21 @@ npm run db:seed                   # optional but recommended
 npm run dev                       # http://localhost:3000
 ```
 
-Seeded development accounts (`npm run db:seed`):
+Seeded development accounts (`npm run db:seed`, password `Password123`):
 
-| Role      | Email                    | Password      |
-| --------- | ------------------------ | ------------- |
-| Employer  | `employer@hireflow.dev`  | `Password123` |
-| Candidate | `candidate@hireflow.dev` | `Password123` |
+| Role       | Email                     |
+| ---------- | ------------------------- |
+| Admin      | `admin@hireflow.dev`      |
+| Employer   | `priya@northwindlabs.dev` |
+| Employer   | `marcus@blueharbor.dev`   |
+| Job seeker | `sam@hireflow.dev`        |
+| Job seeker | `lena@hireflow.dev`       |
+| Job seeker | `tomas@hireflow.dev`      |
+
+The seed is idempotent: running it twice does not create duplicate users,
+profiles, jobs, applications, saved jobs or reviews. It covers every table —
+6 users, 2 employer profiles, 3 job seeker profiles, 10 skills, 4 jobs with
+skill links, 4 applications, 3 saved jobs, notifications and 2 reviews.
 
 > Seed data only bootstraps your local database. The application never reads
 > fixtures or mocks — every screen queries PostgreSQL.
@@ -114,36 +123,100 @@ docker compose down        # stop (data persists in the named volume)
 
 ### Schema workflow
 
-Drizzle is the source of truth (`lib/db/schema.ts`); migrations are committed
-SQL files under `drizzle/`.
+Drizzle is the source of truth (`lib/db/schema.ts`); migrations are committed SQL
+files under `drizzle/`.
 
 ```bash
 npm run db:generate   # generate SQL from schema changes
 npm run db:migrate    # apply pending migrations
 npm run db:push       # push schema directly (prototyping only)
 npm run db:studio     # browse data in Drizzle Studio
-npm run db:seed       # insert development bootstrap data
+npm run db:seed       # insert development data (idempotent)
+```
+
+`db:migrate` runs **`scripts/migrate.mts`**, which uses Drizzle's programmatic
+migrator rather than the `drizzle-kit migrate` CLI. Both apply the same SQL, but
+the script is non-interactive and exits with a proper status code, so it is safe
+for CI and `npm run` in any shell. `drizzle-kit generate` is unchanged.
+
+If a migration is only partially applied (for example the process was killed),
+reset the database and re-apply — the schema is created from a single baseline
+migration:
+
+```bash
+docker exec -e PGPASSWORD=hireflow hireflow-postgres \
+  psql -U hireflow -d hireflow -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;'
+npm run db:migrate && npm run db:seed
 ```
 
 ### Tables
 
-| Table                                   | Purpose                                                       |
-| --------------------------------------- | ------------------------------------------------------------- |
-| `user`                                  | Auth users + HireFlow profile fields (`role`, `headline`, …).  |
-| `account`, `session`, `verification_token` | Auth.js adapter tables.                                    |
-| `company`                               | Employer companies (owner, slug, logo, description).           |
-| `job_post`                              | Salary range, work mode, requirements and publication status.  |
-| `resume`                                | Resume metadata; the file itself lives in Supabase Storage.    |
-| `application`                           | One row per candidate/job pair (unique index enforced).        |
+Three roles: **admin**, **employer**, **job seeker** (`user_role` enum). Admin
+accounts are provisioned by operators and have no profile row.
+
+| Table                 | Purpose                                                                  |
+| --------------------- | ------------------------------------------------------------------------ |
+| `users`               | Identity + role. `password_hash` is a bcrypt digest, never plain text.    |
+| `accounts`            | Auth.js OAuth accounts.                                                   |
+| `sessions`            | Auth.js database sessions (JWT is the active strategy).                    |
+| `verification_tokens` | Auth.js e-mail verification tokens.                                       |
+| `employer_profiles`   | 1:1 with an employer user — company name, logo, industry, size, location. |
+| `job_seeker_profiles` | 1:1 with a job seeker — title, bio, skills, experience, resume/LinkedIn.  |
+| `jobs`                | Postings: requirements, responsibilities, salary range, deadline, status. |
+| `applications`        | One row per (job, applicant); status pipeline from `pending` → `hired`.    |
+| `saved_jobs`          | Bookmarks; unique per (user, job).                                        |
+| `notifications`       | Per-user inbox with a `notification_type` and `is_read` flag.             |
+| `skills`              | Skill catalogue (case-insensitive unique names).                          |
+| `job_skills`          | M:N between `jobs` and `skills`.                                          |
+| `candidate_skills`    | M:N between job seeker users and `skills`.                                |
+| `employer_reviews`    | 1–5 star reviews; one per (employer, reviewer), no self-reviews.          |
+
+### Enums
+
+| Enum                  | Values                                                                              |
+| --------------------- | ----------------------------------------------------------------------------------- |
+| `user_role`           | `admin`, `employer`, `job_seeker`                                                   |
+| `job_status`          | `draft`, `published`, `closed`, `expired`                                           |
+| `employment_type`     | `full_time`, `part_time`, `contract`, `internship`, `temporary`                     |
+| `experience_level`    | `intern`, `entry`, `mid`, `senior`, `lead`, `executive`                             |
+| `application_status`  | `pending`, `reviewing`, `shortlisted`, `interviewing`, `offered`, `hired`, `rejected`, `withdrawn` |
+| `notification_type`   | `application_received`, `application_status_changed`, `job_posted`, `review_received`, `system` |
+
+TypeScript types are generated from the same enums
+(`schema.UserRole`, `schema.JobStatus`, …), so the database and the app cannot
+drift apart.
+
+### Integrity rules enforced by the database
+
+| Rule                                    | Mechanism                                          |
+| --------------------------------------- | -------------------------------------------------- |
+| One profile per user per role           | `UNIQUE (user_id)` on both profile tables          |
+| No duplicate applications               | `UNIQUE (job_id, applicant_id)`                    |
+| No duplicate saved jobs                 | `UNIQUE (user_id, job_id)`                         |
+| One review per employer/reviewer        | `UNIQUE (employer_id, reviewer_id)`                |
+| No self-reviews                         | `CHECK (employer_id <> reviewer_id)`               |
+| Rating is 1–5                           | `CHECK (rating BETWEEN 1 AND 5)`                   |
+| Salary range is coherent                | `CHECK (salary_min <= salary_max)`                 |
+| Salary values are non-negative          | `CHECK (… >= 0)`                                   |
+| Currency is a 3-letter ISO code         | `CHECK (salary_currency ~ '^[A-Z]{3}$')`           |
+| Case-insensitive unique e-mails         | Unique index on `lower(email)`                     |
+| Case-insensitive unique skill names     | Unique index on `lower(name)`                      |
+| Deleting a user removes their data       | `ON DELETE CASCADE` on all user-owned tables       |
+| Deleting a job removes its applications | `ON DELETE CASCADE` on `applications.job_id`       |
 
 ### Supabase Storage (uploads)
 
-1. Create a Supabase project and a **private** bucket (default name
-   `hireflow-uploads`).
-2. Put the project URL, anon key and service role key in `.env.local`.
-3. Uploads happen in Server Actions via `lib/storage/supabase.ts` (service
-   role, never shipped to the browser). Add storage policies/RLS rules before
-   enabling public access of any kind.
+Your project URL, anon key, service-role key and private bucket
+(`SUPABASE_STORAGE_BUCKET`) are what `lib/storage/supabase.ts` uses. Uploads run
+in Server Actions with the service role — the key never reaches the browser.
+Suggested object layout inside the bucket:
+
+```
+resumes/<userId>/<timestamp>-<filename>
+logos/<userId>/<filename>
+```
+
+Verified working: upload → delete round-trip against the configured bucket.
 
 ---
 
@@ -186,7 +259,7 @@ npm run db:seed       # insert development bootstrap data
 │   │   ├── index.ts            # Auth.js configuration
 │   │   ├── session.ts          # getSession / requireUser / requireRole
 │   │   └── password.ts         # bcrypt hashing
-│   ├── validations/            # Zod schemas (auth, job, application, …)
+│   ├── validations/            # Zod schemas (auth, job, profile, …)
 │   ├── storage/supabase.ts     # Server-only Supabase client
 │   ├── errors.ts               # AppError, ActionResult, withAction
 │   ├── env.ts                  # Validated environment access
@@ -196,6 +269,7 @@ npm run db:seed       # insert development bootstrap data
 │   ├── index.ts                # Shared serializable view models
 │   └── next-auth.d.ts          # Session/JWT augmentation (id, role)
 ├── drizzle/                    # Migrations + seed script
+├── scripts/migrate.mts         # Programmatic migration runner
 ├── proxy.ts                    # Next.js 16 route protection (was middleware.ts)
 ├── drizzle.config.ts
 └── components.json             # shadcn/ui configuration
@@ -220,14 +294,99 @@ npm run db:seed       # insert development bootstrap data
 
 All request payloads are Zod schemas in `lib/validations/`:
 
-| Module           | Exports                                                   |
-| ---------------- | --------------------------------------------------------- |
-| `common.ts`      | `uuidSchema`, `slugSchema`, `paginationSchema`            |
-| `auth.ts`        | `signInSchema`, `signUpSchema`, `passwordSchema`          |
-| `job.ts`         | `jobPostSchema`, `createJobPostSchema`, `jobSearchSchema` |
-| `application.ts` | `applyToJobSchema`, `updateApplicationStatusSchema`       |
-| `company.ts`     | `companyProfileSchema`                                    |
-| `resume.ts`      | `resumeMetadataSchema`, upload limits (`MAX_RESUME_BYTES`)|
+| Module           | Exports                                                     |
+| ---------------- | ----------------------------------------------------------- |
+| `common.ts`      | `uuidSchema` (re-export), `slugSchema`, `paginationSchema`  |
+| `auth.ts`        | `SIGN_UP_ROLES`, `signInSchema`, `signUpSchema`, `passwordSchema` |
+| `job.ts`         | `jobSchema`, `createJobSchema`, `updateJobSchema`, `jobSearchSchema` |
+| `application.ts` | `applyToJobSchema`, `updateApplicationStatusSchema`         |
+| `company.ts`     | `COMPANY_SIZES`, `employerProfileSchema`                    |
+| `profile.ts`     | `jobSeekerProfileSchema`, `employerReviewSchema`            |
+| `resume.ts`      | `resumeMetadataSchema`, upload limits (`MAX_RESUME_BYTES`)  |
+
+---
+
+## Database relationships
+
+```
+                       ┌───────────────┐
+                       │     users     │  role: admin | employer | job_seeker
+                       └───────┬───────┘
+            1:1 (employer)     │     1:1 (job seeker)
+        ┌──────────────────────┴───────────────────────┐
+        ▼                                              ▼
+┌────────────────────┐                       ┌──────────────────────┐
+│ employer_profiles  │                       │ job_seeker_profiles  │
+│ UNIQUE (user_id)   │                       │ UNIQUE (user_id)     │
+└─────────┬──────────┘                       └──────────┬───────────┘
+          │ 1:N (jobs.employer_id → users.id)           │ M:N
+          ▼                                             ▼
+     ┌─────────┐                              ┌──────────────────┐
+     │  jobs   │◄─────────── job_skills ─────►│      skills      │
+     └────┬────┘             (M:N)             └────────┬─────────┘
+          │ 1:N                                         │ M:N
+          ├────────────────► applications ◄──────────────┘
+          │                  UNIQUE (job_id, applicant_id)
+          ├────────────────► saved_jobs    UNIQUE (user_id, job_id)
+          │
+          └────────────────► notifications (1:N per user)
+                           employer_reviews (employer + reviewer → users)
+```
+
+**One-to-one (1:1)**
+
+- `employer_profiles.user_id → users.id` and
+  `job_seeker_profiles.user_id → users.id`, both `UNIQUE` and `NOT NULL`.
+  A user has *at most one* profile per role, and the database — not application
+  code — prevents duplicate profile records. Admins have no profile row.
+- In Drizzle these are declared as `users.employerProfile` /
+  `users.jobSeekerProfile` (`relations(..., one(...))`).
+
+**One-to-many (1:N)**
+
+| Parent | Child | FK | On delete |
+| ------ | ----- | -- | --------- |
+| `users` | `jobs` | `jobs.employer_id` | CASCADE (delete employer → their postings) |
+| `users` | `applications` | `applications.applicant_id` | CASCADE |
+| `users` | `saved_jobs` | `saved_jobs.user_id` | CASCADE |
+| `users` | `notifications` | `notifications.user_id` | CASCADE |
+| `users` | `employer_reviews` | `employer_id`, `reviewer_id` | CASCADE |
+| `jobs` | `applications` | `applications.job_id` | CASCADE (delete job → its applications) |
+| `users` | `accounts` / `sessions` | `user_id` | CASCADE (Auth.js) |
+
+`jobs.employer_id` references **`users.id`**, not the profile table: ownership is
+a property of the account and survives profile edits. Company details are read
+through `employer_profiles` (join on `user_id`).
+
+**Many-to-many (M:N)**
+
+- `job_skills (job_id, skill_id)` — composite primary key.
+- `candidate_skills (candidate_id, skill_id)` — composite primary key; cascades
+  from `users` and `skills`.
+- Both link tables have a reverse index on `skill_id` so "all jobs needing
+  TypeScript" is indexed in both directions.
+
+**Duplicate prevention**
+
+| Pair | Constraint |
+| ---- | ---------- |
+| One application per job per applicant | `UNIQUE (job_id, applicant_id)` |
+| One save per user per job | `UNIQUE (user_id, job_id)` |
+| One profile per user | `UNIQUE (user_id)` on both profile tables |
+| One review per employer per reviewer | `UNIQUE (employer_id, reviewer_id)` |
+
+Because these are real constraints, a Server Action can attempt the insert and
+translate a unique violation (`23505`) into a `CONFLICT` `ActionResult` instead
+of doing a racy read-then-write.
+
+**Indexes**
+
+Indexes exist for the queries the product actually runs: `jobs(status,
+created_at)` for the job board, `jobs(employer_id)` for the employer dashboard,
+`applications(applicant_id, applied_at)` for "my applications",
+`applications(job_id, status)` for the applicant pipeline,
+`notifications(user_id, is_read)` for the unread badge, plus role/category/
+experience/skill lookup indexes.
 
 ---
 
@@ -246,14 +405,14 @@ All request payloads are Zod schemas in `lib/validations/`:
   errors are logged and replaced with a generic message.
 
 ```ts
-export const createJobPost = withAction<JobPostInput, { id: string }>(
+export const createJob = withAction<JobInput, { id: string }>(
   async (input) => {
     const user = await requireRole("employer");
-    const data = jobPostSchema.parse(input);
+    const data = jobSchema.parse(input);
     // ...persist with Drizzle
     return { id };
   },
-  { action: "createJobPost" },
+  { action: "createJob" },
 );
 ```
 
@@ -269,12 +428,16 @@ failures.
 - **Auth.js v5** with a **JWT session strategy** (required for credentials
   sign-in) and the **Drizzle adapter** wired up, so OAuth providers and email
   verification can be added without a migration.
-- Passwords are hashed with **bcrypt** (cost 12) in `lib/auth/password.ts`.
+- Passwords are hashed with **bcrypt** (cost 12) in `lib/auth/password.ts`;
+  `users.password_hash` stores only the digest.
+- Public sign-up offers **employer** and **job seeker** roles only
+  (`SIGN_UP_ROLES`); `admin` accounts are provisioned by operators.
 - `proxy.ts` (Next.js 16's replacement for `middleware.ts`) redirects
   unauthenticated requests to `/sign-in?next=…` for `/dashboard` and
   `/employer`, and sends signed-in users away from the auth pages.
 - `lib/auth/session.ts` exposes `getSession()`, `requireSession()` (redirects),
-  and `requireUser()` / `requireRole()` (throw `AppError` for Server Actions).
+  and `requireUser()` / `requireRole("employer", "admin")` (throw `AppError` for
+  Server Actions).
 - The session is typed in `types/next-auth.d.ts`: `session.user.id` and
   `session.user.role` are always available.
 
@@ -343,20 +506,29 @@ npx shadcn@latest add <component>
 These are intentionally **not** built yet — the foundation must stay verifiable
 in small increments:
 
-1. **Company onboarding** — Server Action + form using `companyProfileSchema`.
-2. **Job post CRUD** — create/publish/close with `jobPostSchema`; public job
-   board reading only `status = 'published'`.
-3. **Resume uploads** — Server Action calling `getSupabaseAdmin()` +
-   `resumeMetadataSchema`, inserting into `resume`.
-4. **Applications** — `applyToJobSchema`, duplicate-application handling via the
-   unique index, employer status transitions.
-5. **OAuth providers** — add GitHub/Google to `lib/auth/index.ts` (the adapter is
+1. **Employer onboarding** — Server Action upserting `employer_profiles` with
+   `employerProfileSchema` (safe: `user_id` is unique).
+2. **Job seeker onboarding** — upsert `job_seeker_profiles` and sync
+   `candidate_skills` from `jobSeekerProfileSchema.skills`.
+3. **Job CRUD** — `jobSchema` → `jobs` + `job_skills`; the public board reads
+   `status = 'published'` and ignores past `deadline`.
+4. **Applications** — `applyToJobSchema`; map Postgres `23505` on
+   `applications_job_applicant_unique` to a `CONFLICT` result, then employer
+   status transitions via `updateApplicationStatusSchema`.
+5. **Resume uploads** — Server Action combining `resumeMetadataSchema`,
+   `getSupabaseAdmin()` and the private bucket; store the object path in
+   `job_seeker_profiles.resume_url`.
+6. **Saved jobs & notifications** — toggle inserts into `saved_jobs`, and write
+   `notifications` rows inside the same transaction as status changes.
+7. **Reviews** — `employerReviewSchema` → `employer_reviews` (unique pair and
+   rating/self-review checks already protect the data).
+8. **OAuth providers** — add GitHub/Google to `lib/auth/index.ts` (the adapter is
    already configured).
-6. **Observability** — swap the `logger` transport for Sentry/Axiom and add rate
+9. **Observability** — swap the `logger` transport for Sentry/Axiom and add rate
    limiting on auth actions.
-7. **Testing** — Vitest for validation/action units, Playwright for auth flows.
-8. **Deployment** — set production env vars, run `db:migrate` in CI, then serve
-   with `npm run build && npm run start`.
+10. **Testing** — Vitest for validation/action units, Playwright for auth flows.
+11. **Deployment** — set production env vars, run `db:migrate` in CI, then serve
+    with `npm run build && npm run start`.
 
 ---
 

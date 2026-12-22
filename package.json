@@ -12,6 +12,7 @@
     "db:migrate": "tsx scripts/migrate.mts",
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",
+    "db:check": "tsx scripts/db-check.mts",
     "db:seed": "tsx drizzle/seed.ts"
   },
   "dependencies": {
@@ -54,6 +55,7 @@
     "typescript": "^5"
   }
 }
+
 
 
 

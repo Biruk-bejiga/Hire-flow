@@ -117,9 +117,31 @@ docker compose down        # stop (data persists in the named volume)
 
 ### Option B — hosted PostgreSQL (Supabase / Neon / RDS)
 
-1. Create a database and copy the **pooled** connection string into
-   `DATABASE_URL` (append `?sslmode=require` if your provider asks for it).
-2. Run `npm run db:migrate` to apply the schema.
+1. Copy the **pooled** connection string into `DATABASE_URL` (append
+   `?sslmode=require` if your provider asks for it).
+2. Verify it before doing anything else:
+
+   ```bash
+   npm run db:check     # prints DNS + TCP + credential diagnostics
+   ```
+
+3. Apply the schema and seed: `npm run db:migrate && npm run db:seed`.
+
+> **Supabase gotcha — use the pooler, not `db.<ref>.supabase.co`.**
+> Supabase's *direct* host publishes **only an IPv6 (AAAA)** record. On an
+> IPv4-only network (or where the resolver refuses AAAA queries) Node fails with
+> `getaddrinfo ENOTFOUND`, which looks like a credentials problem but is not.
+> The pooler hosts (`aws-0-<region>.pooler.supabase.com`) are dual-stack.
+> `npm run db:check` tests the configured URL, walks every pooler region, and
+> prints the exact working string:
+>
+> ```bash
+> npm run db:check            # diagnose
+> npm run db:check -- --write # also rewrite DATABASE_URL in .env.local
+> ```
+>
+> The pooler username is `<db-user>.<project-ref>`, e.g.
+> `postgres.wjutkljszorczilttrol`, and the port stays `5432`.
 
 ### Schema workflow
 
@@ -129,6 +151,7 @@ files under `drizzle/`.
 ```bash
 npm run db:generate   # generate SQL from schema changes
 npm run db:migrate    # apply pending migrations
+npm run db:check      # diagnose DATABASE_URL connectivity
 npm run db:push       # push schema directly (prototyping only)
 npm run db:studio     # browse data in Drizzle Studio
 npm run db:seed       # insert development data (idempotent)
@@ -136,8 +159,10 @@ npm run db:seed       # insert development data (idempotent)
 
 `db:migrate` runs **`scripts/migrate.mts`**, which uses Drizzle's programmatic
 migrator rather than the `drizzle-kit migrate` CLI. Both apply the same SQL, but
-the script is non-interactive and exits with a proper status code, so it is safe
-for CI and `npm run` in any shell. `drizzle-kit generate` is unchanged.
+the script is non-interactive, exits with a proper status code, and prints
+actionable hints (missing Docker, IPv6-only host, bad password) when the
+connection fails — see `scripts/connection-hint.ts`. `drizzle-kit generate` is
+unchanged.
 
 If a migration is only partially applied (for example the process was killed),
 reset the database and re-apply — the schema is created from a single baseline
